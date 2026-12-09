@@ -1,0 +1,152 @@
+# ============================================================================
+# 阶差检测仪上位机 · 云端打包（安卓 APK + Windows EXE）
+#
+# 这个版本适配「网页上传」：源码以 source.zip 放在仓库根目录，
+# 流水线第一步自动解压，再进入 step_gauge_app/ 编译。
+#
+# 网页操作只需两步：
+#   1. Add file -> Create new file  -> 路径填 .github/workflows/build-step-gauge.yml -> 粘贴本文件
+#   2. Add file -> Upload files     -> 把 source.zip 拖进去
+# ============================================================================
+name: build-step-gauge
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: step-gauge-${{ github.ref }}
+  cancel-in-progress: true
+
+# 所有 run 步骤默认在 step_gauge_app/ 里执行，
+# 但「解压」那一步会临时用 working-directory: . 覆盖，此时该目录还不存在。
+defaults:
+  run:
+    working-directory: step_gauge_app
+
+jobs:
+  android:
+    name: 安卓 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解压源码包
+        working-directory: .
+        run: |
+          if [ -f source.zip ]; then
+            unzip -q -o source.zip
+            echo "source.zip 已解压"
+          else
+            echo "未发现 source.zip，假设源码已直接提交"
+          fi
+          echo "--- 仓库根目录 ---"
+          ls -1a
+          echo "--- 源码目录 ---"
+          ls -1 step_gauge_app || { echo "::error::缺少 step_gauge_app 目录，源码没上去"; exit 1; }
+          echo "--- dart 文件数 ---"
+          find step_gauge_app/lib -name '*.dart' | wc -l
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      # 先备份 lib/ 与 pubspec，生成平台壳后再盖回，避免模板的 main.dart 冲掉业务代码
+      - name: 生成安卓壳
+        run: |
+          cp -r lib /tmp/lib_bak
+          cp pubspec.yaml /tmp/pubspec_bak
+          flutter create --platforms=android --org com.aircraft --project-name step_gauge_app .
+          rm -rf lib && cp -r /tmp/lib_bak lib
+          cp /tmp/pubspec_bak pubspec.yaml
+          echo "--- 恢复后的入口 ---"
+          head -3 lib/main.dart
+
+      - name: 打补丁（权限 + 明文流量）
+        run: python3 scripts/ci_patch_android.py
+
+      - name: 检查中文字体
+        run: |
+          if [ ! -f assets/fonts/NotoSansSC-Regular.ttf ]; then
+            echo "::warning::缺少 assets/fonts/NotoSansSC-Regular.ttf，PDF 报告中文可能显示为空白"
+          fi
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 静态检查（不阻断构建）
+        run: flutter analyze --no-fatal-infos || true
+
+      - name: 编译 release APK
+        run: flutter build apk --release --split-per-abi
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: step-gauge-apk
+          path: step_gauge_app/build/app/outputs/flutter-apk/*.apk
+          retention-days: 30
+
+  windows:
+    name: Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解压源码包
+        shell: pwsh
+        working-directory: .
+        run: |
+          if (Test-Path source.zip) {
+            Expand-Archive -Path source.zip -DestinationPath . -Force
+            Write-Host "source.zip 已解压"
+          } else {
+            Write-Host "未发现 source.zip，假设源码已直接提交"
+          }
+          Get-ChildItem -Name
+          if (-not (Test-Path step_gauge_app)) {
+            Write-Host "::error::缺少 step_gauge_app 目录，源码没上去"
+            exit 1
+          }
+
+      - name: 安装 Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: 生成 Windows 壳
+        shell: bash
+        run: |
+          cp -r lib /tmp/lib_bak
+          cp pubspec.yaml /tmp/pubspec_bak
+          flutter create --platforms=windows --org com.aircraft --project-name step_gauge_app .
+          rm -rf lib && cp -r /tmp/lib_bak lib
+          cp /tmp/pubspec_bak pubspec.yaml
+          head -3 lib/main.dart
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 编译 release EXE
+        run: flutter build windows --release
+
+      - name: 上传 Windows 产物（整个 Release 目录，缺 DLL 跑不起来）
+        uses: actions/upload-artifact@v4
+        with:
+          name: step-gauge-windows
+          path: step_gauge_app/build/windows/x64/runner/Release/**
+          retention-days: 30
